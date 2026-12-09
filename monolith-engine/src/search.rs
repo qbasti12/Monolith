@@ -550,7 +550,8 @@ impl Searcher {
         let static_eval = if in_check {
             -INF
         } else {
-            self.eval_at(board, acc_ply)
+            let raw = self.eval_at(board, acc_ply);
+            (raw + self.order.corr_adjustment(board)).clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
         };
         self.stack[ply].static_eval = static_eval;
         let improving = ply >= 2
@@ -666,6 +667,7 @@ impl Searcher {
         let mut best_score = -INF;
         let mut best_move = Move::NONE;
         let mut quiet_tried = MoveList::new();
+        let mut noisy_tried = MoveList::new();
         let mut quiets_cnt = 0usize;
         let ext = u8::from(in_check && ply < 32);
         let lmp_limit = if improving {
@@ -879,6 +881,8 @@ impl Searcher {
                         self.order.store_countermove(prev_move, mv);
                         self.order
                             .update_history(board, mv, depth, &quiet_tried, ch1, ch2);
+                    } else {
+                        self.order.update_capthist(board, mv, depth, &noisy_tried);
                     }
                     break;
                 }
@@ -886,6 +890,8 @@ impl Searcher {
 
             if is_quiet {
                 quiet_tried.push(mv);
+            } else {
+                noisy_tried.push(mv);
             }
         }
 
@@ -898,6 +904,21 @@ impl Searcher {
                 Bound::Exact
             };
             self.tt.store(key, depth, best_score, bound, best_move, ply);
+            if !in_check
+                && best_score.abs() < MATE_BOUND
+                && (best_move.is_none() || (!best_move.is_capture() && !best_move.is_promotion()))
+            {
+                let valid_corr = match bound {
+                    Bound::Exact => true,
+                    Bound::Lower => best_score > static_eval,
+                    Bound::Upper => best_score < static_eval,
+                    Bound::None => false,
+                };
+                if valid_corr {
+                    self.order
+                        .update_corr(board, depth, best_score - static_eval);
+                }
+            }
         }
 
         best_score

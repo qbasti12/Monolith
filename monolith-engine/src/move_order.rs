@@ -1,12 +1,40 @@
 //! Preallocated move ordering tables (TT, SEE captures, killers, countermoves, history, conthist, LMR).
 
-use monolith_core::types::{Move, MoveList};
+use monolith_core::types::{Color, Move, MoveList, PieceType};
 use monolith_core::Board;
 
 use crate::eval::{see_ge, MG_PIECE_VALUES};
 use crate::search_types::{apply_history_delta, captured_piece_value, MAX_PLY};
 
 const PIECE_TO_SLOTS: usize = 12 * 64;
+const CORR_SIZE: usize = 16_384;
+const CORR_MASK: usize = CORR_SIZE - 1;
+const CORR_SCALE: i32 = 256;
+const CORR_MAX: i32 = 16_384; // +/- 64 cp max correction
+
+#[inline]
+fn pawn_corr_index(board: &Board) -> usize {
+    let wp = board.piece_bb(Color::White, PieceType::Pawn);
+    let bp = board.piece_bb(Color::Black, PieceType::Pawn);
+    let mut h = wp.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ bp.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 30;
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+    ((h ^ (h >> 27)) as usize) & CORR_MASK
+}
+
+#[inline]
+fn capthist_indices(board: &Board, mv: Move) -> Option<(usize, usize, usize)> {
+    let attacker = piece_to_slot(board, mv)? / 64;
+    let to_sq = mv.to_sq().index();
+    let victim_pt = if mv.is_en_passant() {
+        PieceType::Pawn.index()
+    } else if let Some((_, pt)) = board.piece_on(mv.to_sq()) {
+        pt.index()
+    } else {
+        PieceType::Pawn.index()
+    };
+    Some((attacker, to_sq, victim_pt))
+}
 
 /// Maps a move on the pre-move `board` to its `(color, piece_type, to_sq)` slot in `0..768`.
 #[inline]
@@ -27,6 +55,8 @@ pub(crate) struct OrderTables {
     pub killers: Vec<[Move; 2]>,
     pub history: Box<[[[i32; 64]; 64]; 2]>,
     pub conthist: Box<[[i16; PIECE_TO_SLOTS]; PIECE_TO_SLOTS]>,
+    pub capthist: Box<[[[i16; 6]; 64]; 12]>,
+    pub corrhist: Box<[[i16; CORR_SIZE]; 2]>,
     pub countermoves: Box<[[Move; 64]; 64]>,
     pub lmr_table: [[u8; 64]; 64],
 }
@@ -47,10 +77,18 @@ impl OrderTables {
             .try_into()
             .unwrap_or_else(|_| unreachable!("conthist len == PIECE_TO_SLOTS"));
 
+        let corr_vec = vec![[0i16; CORR_SIZE]; 2];
+        let corrhist: Box<[[i16; CORR_SIZE]; 2]> = corr_vec
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("corrhist len == 2"));
+
         Self {
             killers: vec![[Move::NONE; 2]; MAX_PLY],
             history: Box::new([[[0i32; 64]; 64]; 2]),
             conthist,
+            capthist: Box::new([[[0i16; 6]; 64]; 12]),
+            corrhist,
             countermoves: Box::new([[Move::NONE; 64]; 64]),
             lmr_table,
         }
@@ -65,6 +103,14 @@ impl OrderTables {
         }
         for row in self.conthist.iter_mut() {
             row.fill(0);
+        }
+        for piece in self.capthist.iter_mut() {
+            for sq in piece.iter_mut() {
+                sq.fill(0);
+            }
+        }
+        for side in self.corrhist.iter_mut() {
+            side.fill(0);
         }
         for row in self.countermoves.iter_mut() {
             row.fill(Move::NONE);
@@ -84,7 +130,33 @@ impl OrderTables {
                 *val /= 2;
             }
         }
+        for piece in self.capthist.iter_mut() {
+            for sq in piece.iter_mut() {
+                for val in sq.iter_mut() {
+                    *val /= 2;
+                }
+            }
+        }
         self.killers.fill([Move::NONE; 2]);
+    }
+
+    #[inline]
+    pub fn corr_adjustment(&self, board: &Board) -> i32 {
+        let stm = board.side_to_move().index();
+        let idx = pawn_corr_index(board);
+        (self.corrhist[stm][idx] as i32) / CORR_SCALE
+    }
+
+    #[inline]
+    pub fn update_corr(&mut self, board: &Board, depth: u8, diff: i32) {
+        let stm = board.side_to_move().index();
+        let idx = pawn_corr_index(board);
+        let weight = (depth as i32 + 1).min(16);
+        let scaled_diff = (diff * CORR_SCALE).clamp(-CORR_MAX, CORR_MAX);
+        let entry = &mut self.corrhist[stm][idx];
+        let cur = *entry as i32;
+        let updated = (cur * (256 - weight) + scaled_diff * weight) / 256;
+        *entry = updated.clamp(-CORR_MAX, CORR_MAX) as i16;
     }
 
     #[inline]
@@ -176,6 +248,24 @@ impl OrderTables {
         }
     }
 
+    pub fn update_capthist(
+        &mut self,
+        board: &Board,
+        best: Move,
+        depth: u8,
+        noisy_tried: &MoveList,
+    ) {
+        let bonus = (depth as i32) * (depth as i32);
+        if let Some((a, to, v)) = capthist_indices(board, best) {
+            apply_conthist_delta(&mut self.capthist[a][to][v], bonus);
+        }
+        for &m in noisy_tried.iter() {
+            if let Some((a, to, v)) = capthist_indices(board, m) {
+                apply_conthist_delta(&mut self.capthist[a][to][v], -bonus);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn score_moves(
         &self,
@@ -213,7 +303,10 @@ impl OrderTables {
                     .promotion_piece()
                     .map(|pt| MG_PIECE_VALUES[pt.index()])
                     .unwrap_or(0);
-                let mvv_lva = victim_val * 16 - attacker_val + promo_val;
+                let ch_score = capthist_indices(board, mv)
+                    .map(|(a, to, v)| self.capthist[a][to][v] as i32)
+                    .unwrap_or(0);
+                let mvv_lva = victim_val * 16 - attacker_val + promo_val + ch_score / 4;
                 if see_ge(board, mv, 0) {
                     scores[i] = 1_000_000 + mvv_lva;
                 } else {
