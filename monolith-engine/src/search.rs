@@ -188,6 +188,8 @@ impl Searcher {
         let max_depth = limits.max_depth.clamp(1, (MAX_PLY - 4) as u8);
         let multi_pv = limits.multi_pv.clamp(1, MAX_MULTI_PV).min(root_moves.len());
         let mut prev_best_score = 0i32;
+        let mut prev_best_move = Move::NONE;
+        let mut best_move_stability = 0u8;
 
         for depth in 1..=max_depth {
             if depth > 1 {
@@ -195,13 +197,35 @@ impl Searcher {
                     break;
                 }
                 if let Some(soft) = self.soft_deadline {
-                    if Instant::now() >= soft {
+                    let now = Instant::now();
+                    if limits.movetime.is_none() && depth >= 6 {
+                        let base_dur = soft.saturating_duration_since(self.start_time);
+                        let factor_pct: u32 = if best_move_stability >= 5 {
+                            75
+                        } else if best_move_stability >= 3 {
+                            85
+                        } else if best_move_stability == 0 {
+                            130
+                        } else {
+                            100
+                        };
+                        let mut adj_soft = self.start_time + (base_dur * factor_pct) / 100;
+                        if let Some(hard) = self.hard_deadline {
+                            if adj_soft > hard {
+                                adj_soft = hard;
+                            }
+                        }
+                        if now >= adj_soft {
+                            break;
+                        }
+                    } else if now >= soft {
                         break;
                     }
                 }
             }
 
             self.seldepth = depth;
+            let prev_score_before_depth = prev_best_score;
             let mut excluded = MoveList::new();
             let mut depth_lines = [PvLine::default(); MAX_MULTI_PV];
             let mut completed_pvs = 0usize;
@@ -264,20 +288,33 @@ impl Searcher {
             }
 
             if completed_pvs > 0 && (!self.stopped || depth == 1) {
+                let cur_best = depth_lines[0].moves[0];
+                let cur_score = depth_lines[0].score;
+                if cur_best == prev_best_move
+                    && (depth <= 2 || prev_score_before_depth - cur_score < 30)
+                {
+                    best_move_stability = best_move_stability.saturating_add(1);
+                } else {
+                    best_move_stability = 0;
+                    prev_best_move = cur_best;
+                }
                 result.pv_lines[..completed_pvs].copy_from_slice(&depth_lines[..completed_pvs]);
                 result.pv_count = completed_pvs;
-                result.best_move = depth_lines[0].moves[0];
+                result.best_move = cur_best;
                 result.ponder_move = if depth_lines[0].len >= 2 {
                     depth_lines[0].moves[1]
                 } else {
                     Move::NONE
                 };
-                result.score = depth_lines[0].score;
+                result.score = cur_score;
                 result.depth = depth;
                 result.seldepth = self.seldepth;
             }
 
             if self.stopped {
+                break;
+            }
+            if root_moves.len() == 1 && depth >= 4 && limits.movetime.is_none() {
                 break;
             }
             if multi_pv == 1 && prev_best_score.abs() >= MATE_BOUND {
@@ -326,7 +363,7 @@ impl Searcher {
             return self.root_search(board, depth, -INF, INF, root_moves, excluded);
         }
 
-        let mut delta = 20i32;
+        let mut delta = 14i32;
         let mut alpha = (prev_score - delta).max(-INF);
         let mut beta = (prev_score + delta).min(INF);
 
@@ -343,8 +380,8 @@ impl Searcher {
             } else {
                 return (score, mv);
             }
-            delta *= 2;
-            if delta > 500 {
+            delta += delta / 2;
+            if delta > 400 {
                 return self.root_search(board, depth, -INF, INF, root_moves, excluded);
             }
         }

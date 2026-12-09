@@ -196,6 +196,33 @@ pub fn run_uci_loop<R: BufRead, W: Write + Send + 'static>(reader: R, writer: W)
     Ok(())
 }
 
+fn try_autoload_default_nnue(searcher: &mut Searcher) {
+    let candidates = [
+        std::path::PathBuf::from("nnue/best.mnue"),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("nnue/best.mnue")))
+            .unwrap_or_default(),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| {
+                p.parent()
+                    .and_then(|d| d.parent())
+                    .and_then(|d| d.parent())
+                    .map(|d| d.join("nnue/best.mnue"))
+            })
+            .unwrap_or_default(),
+    ];
+    for path in &candidates {
+        if !path.as_os_str().is_empty() && path.is_file() {
+            if let Ok(net) = NnueNet::load_from_file(path) {
+                searcher.set_nnue(Some(Arc::new(net)));
+                return;
+            }
+        }
+    }
+}
+
 fn spawn_worker<W: Write + Send + 'static>(
     cmd_rx: Receiver<WorkerCmd>,
     out: Arc<Mutex<BufWriter<W>>>,
@@ -205,6 +232,7 @@ fn spawn_worker<W: Write + Send + 'static>(
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut searcher = Searcher::new(DEFAULT_TT_MB);
+        try_autoload_default_nnue(&mut searcher);
         searcher.set_stop_flag(Arc::clone(&stop_flag));
         let mut board = Board::startpos();
         let mut opts = EngineOptions::default();
