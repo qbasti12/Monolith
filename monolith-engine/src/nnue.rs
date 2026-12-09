@@ -148,12 +148,43 @@ impl NnueNet {
             let add0 = &w[f_add0..f_add0 + NNUE_HL];
 
             if d.sub_count == 1 && d.add_count == 1 {
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let mut i = 0;
+                    while i < NNUE_HL {
+                        let sv = vld1q_s16(s.as_ptr().add(i));
+                        let sub0v = vld1q_s16(sub0.as_ptr().add(i));
+                        let add0v = vld1q_s16(add0.as_ptr().add(i));
+                        vst1q_s16(
+                            out.as_mut_ptr().add(i),
+                            vaddq_s16(vsubq_s16(sv, sub0v), add0v),
+                        );
+                        i += 8;
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
                 for i in 0..NNUE_HL {
                     out[i] = s[i].wrapping_sub(sub0[i]).wrapping_add(add0[i]);
                 }
             } else if d.sub_count == 2 && d.add_count == 1 {
                 let f_sub1 = if persp == 0 { d.subs[1].0 } else { d.subs[1].1 } * NNUE_HL;
                 let sub1 = &w[f_sub1..f_sub1 + NNUE_HL];
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let mut i = 0;
+                    while i < NNUE_HL {
+                        let sv = vld1q_s16(s.as_ptr().add(i));
+                        let sub0v = vld1q_s16(sub0.as_ptr().add(i));
+                        let sub1v = vld1q_s16(sub1.as_ptr().add(i));
+                        let add0v = vld1q_s16(add0.as_ptr().add(i));
+                        let r = vaddq_s16(vsubq_s16(vsubq_s16(sv, sub0v), sub1v), add0v);
+                        vst1q_s16(out.as_mut_ptr().add(i), r);
+                        i += 8;
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
                 for i in 0..NNUE_HL {
                     out[i] = s[i]
                         .wrapping_sub(sub0[i])
@@ -165,6 +196,25 @@ impl NnueNet {
                 let f_add1 = if persp == 0 { d.adds[1].0 } else { d.adds[1].1 } * NNUE_HL;
                 let sub1 = &w[f_sub1..f_sub1 + NNUE_HL];
                 let add1 = &w[f_add1..f_add1 + NNUE_HL];
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let mut i = 0;
+                    while i < NNUE_HL {
+                        let sv = vld1q_s16(s.as_ptr().add(i));
+                        let sub0v = vld1q_s16(sub0.as_ptr().add(i));
+                        let sub1v = vld1q_s16(sub1.as_ptr().add(i));
+                        let add0v = vld1q_s16(add0.as_ptr().add(i));
+                        let add1v = vld1q_s16(add1.as_ptr().add(i));
+                        let r = vaddq_s16(
+                            vaddq_s16(vsubq_s16(vsubq_s16(sv, sub0v), sub1v), add0v),
+                            add1v,
+                        );
+                        vst1q_s16(out.as_mut_ptr().add(i), r);
+                        i += 8;
+                    }
+                }
+                #[cfg(not(target_arch = "aarch64"))]
                 for i in 0..NNUE_HL {
                     out[i] = s[i]
                         .wrapping_sub(sub0[i])
@@ -210,13 +260,49 @@ impl NnueNet {
         let us = &acc.vals[us_idx];
         let them = &acc.vals[them_idx];
 
-        let mut sum: i64 = 0;
-        for i in 0..NNUE_HL {
-            let vu = (us[i] as i32).clamp(0, NNUE_QA) as i64;
-            let vt = (them[i] as i32).clamp(0, NNUE_QA) as i64;
-            sum += vu * vu * self.out_weights[i] as i64;
-            sum += vt * vt * self.out_weights[NNUE_HL + i] as i64;
-        }
+        #[cfg(target_arch = "aarch64")]
+        let sum: i64 = unsafe {
+            use std::arch::aarch64::*;
+            let zero = vdupq_n_s16(0);
+            let qa_v = vdupq_n_s16(NNUE_QA as i16);
+            let mut acc0 = vdupq_n_s64(0);
+            let mut acc1 = vdupq_n_s64(0);
+            let mut i = 0;
+            while i < NNUE_HL {
+                let u = vminq_s16(vmaxq_s16(vld1q_s16(us.as_ptr().add(i)), zero), qa_v);
+                let t = vminq_s16(vmaxq_s16(vld1q_s16(them.as_ptr().add(i)), zero), qa_v);
+                let wu = vld1q_s16(self.out_weights.as_ptr().add(i));
+                let wt = vld1q_s16(self.out_weights.as_ptr().add(NNUE_HL + i));
+
+                let u_lo = vget_low_s16(u);
+                let u_hi = vget_high_s16(u);
+                let u2_lo = vmull_s16(u_lo, u_lo);
+                let u2_hi = vmull_s16(u_hi, u_hi);
+                acc0 = vpadalq_s32(acc0, vmulq_s32(u2_lo, vmovl_s16(vget_low_s16(wu))));
+                acc1 = vpadalq_s32(acc1, vmulq_s32(u2_hi, vmovl_s16(vget_high_s16(wu))));
+
+                let t_lo = vget_low_s16(t);
+                let t_hi = vget_high_s16(t);
+                let t2_lo = vmull_s16(t_lo, t_lo);
+                let t2_hi = vmull_s16(t_hi, t_hi);
+                acc0 = vpadalq_s32(acc0, vmulq_s32(t2_lo, vmovl_s16(vget_low_s16(wt))));
+                acc1 = vpadalq_s32(acc1, vmulq_s32(t2_hi, vmovl_s16(vget_high_s16(wt))));
+                i += 8;
+            }
+            vaddvq_s64(vaddq_s64(acc0, acc1))
+        };
+
+        #[cfg(not(target_arch = "aarch64"))]
+        let sum: i64 = {
+            let mut acc_sum: i64 = 0;
+            for i in 0..NNUE_HL {
+                let vu = (us[i] as i32).clamp(0, NNUE_QA) as i64;
+                let vt = (them[i] as i32).clamp(0, NNUE_QA) as i64;
+                acc_sum += vu * vu * self.out_weights[i] as i64;
+                acc_sum += vt * vt * self.out_weights[NNUE_HL + i] as i64;
+            }
+            acc_sum
+        };
 
         let eval = (sum / NNUE_QA as i64 + self.out_bias as i64) * NNUE_SCALE as i64
             / (NNUE_QA as i64 * NNUE_QB as i64);
